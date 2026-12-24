@@ -1,5 +1,6 @@
 from dataclasses import dataclass
-import torch
+import math
+import torch 
 import torch.nn as nn
 from torch.nn import functional as F
 
@@ -63,7 +64,7 @@ class Block(nn.Module):
     def __init__(self,config):
         super().__init__()
         self.ln_1 = nn.LayerNorm(config.n_embd)
-        self.attn = nn.CasualSelfAttention(config)
+        self.attn = CasualSelfAttention(config)
         self.ln_2 = nn.LayerNorm(config.n_embd)
         self.mlp = MLP(config)
 
@@ -75,7 +76,7 @@ class Block(nn.Module):
 
 @dataclass
 class GPTConfig:
-    vocab_size: int = 50257
+    vocab_size: int = 50257 
     block_size: int = 1024 # max seq length
     n_layer: int = 12
     n_head: int = 12
@@ -91,25 +92,29 @@ class GPT(nn.Module):
         self.transformer = nn.ModuleDict(dict(
             wte = nn.Embedding(config.vocab_size, config.n_embd),
             wpe = nn.Embedding(config.block_size, config.n_embd),
-            h = nn.ModuleList(Block(config) for _ in range(config.n_layer)),  ## This Block contains the actual masked multi head attention and feed forward nn and layer norms
+            h = nn.ModuleList(Block(config) for _ in range(config.n_layer)),  ## This Block contains the actual masked multi head attention and feed forward nn and layer norms 
             ln_f = nn.LayerNorm(config.n_embd),
         ))
-        self.lm_head = nn.Linear(config.n_emb, config.vocab_size, bias = False)
+        self.lm_head = nn.Linear(config.n_embd, config.vocab_size, bias = False)
 
 
-class GPT(nn.Module):
+    def forward(self, idx):   # idx - token indices
+        # idx shape - (B, T)
+        B, T = idx.shape
+        assert T <= self.config.block_size, f"Cannot forward seq of len {T} block size is {self.config.block_size} "
+        pos = torch.arange(0,T, dtype = torch.long, device = idx.device)
+        pos_emb = self.transformer.wpe(pos) # pos emb shape - (T, n_emb)
+        tok_emb = self.transformer.wte(idx) # tok emb shape - (B, T, n_embd) since idx starts with B sentences with T tokens each.
+        x = pos_emb + tok_emb
+        # forward the x through the transformers
+        for block in self.transformer.h: #transformer.h is basically the h blocks of the 12 transformers and if we see the above def in the self.transformers we can see that this is implementing the forward defined in the Block. 
+            x = block(x)
+        # Final Layer norm
+        x = self.transformer.ln_f(x)
+        logits = self.lm_head(x) # Shape - (B, T, vocab_size) if we apply the softmax on  the vocab size we get the next word from teh vocab i.e the one word thats going to come next from the vocab_size number of words.
+        return logits
+    
 
-    def __init__(self, config):
-        super().__init__()
-        self.config = config
-
-        self.transformer = nn.ModuleDict(dict(
-            wte = nn.Embedding(config.vocab_size, config.n_embd),
-            wpe = nn.Embedding(config.block_size, config.n_embd),
-            h = nn.ModuleList([Block(config) for _ in range(config.n_layer)]),
-            ln_f = nn.LayerNorm(config.n_embd),
-        ))
-        self.lm_head = nn.Linear(config.n_embd, config.vocab_size, bias=False)
 
     @classmethod
     def from_pretrained(cls, model_type):
@@ -128,6 +133,43 @@ class GPT(nn.Module):
         config_args['vocab_size'] = 50257 # always 50257 for GPT model checkpoints
         config_args['block_size'] = 1024  # always 1024 for GPT model checkpoints
         # create a from-scratch initialized minGPT model
+        config = GPTConfig(**config_args)
+        model = GPT(config)
+        sd = model.state_dict()
+        sd_keys = sd.keys()
+        sd_keys = [k for k in sd_keys if not k.endswith('.attn.bias')] # discard this mask / buffer, not a param
+
+        # init a huggingface/transformers model
+        model_hf = GPT2LMHeadModel.from_pretrained(model_type)
+        sd_hf = model_hf.state_dict()
+
+        # copy while ensuring all of the parameters are aligned and match in names and shapes
+        sd_keys_hf = sd_hf.keys()
+        sd_keys_hf = [k for k in sd_keys_hf if not k.endswith('.attn.masked_bias')] # ignore these, just a buffer
+        sd_keys_hf = [k for k in sd_keys_hf if not k.endswith('.attn.bias')] # same, just the mask (buffer)
+        transposed = ['attn.c_attn.weight', 'attn.c_proj.weight', 'mlp.c_fc.weight', 'mlp.c_proj.weight']
+        # basically the openai checkpoints use a "Conv1D" module, but we only want to use a vanilla Linear
+        # this means that we have to transpose these weights when we import them
+        assert len(sd_keys_hf) == len(sd_keys), f"mismatched keys: {len(sd_keys_hf)} != {len(sd_keys)}"
+        for k in sd_keys_hf:
+            if any(k.endswith(w) for w in transposed):
+                # special treatment for the Conv1D weights we need to transpose
+                assert sd_hf[k].shape[::-1] == sd[k].shape
+                with torch.no_grad():
+                    sd[k].copy_(sd_hf[k].t())
+            else:
+                # vanilla copy over the other parameters
+                assert sd_hf[k].shape == sd[k].shape
+                with torch.no_grad():
+                    sd[k].copy_(sd_hf[k])
+
+        return model
+
+# --------------
+num_return_sequences = 5
+max_length = 30
+
 
 model = GPT.from_pretrained('gpt2')
-print("looks good")
+model.eval()
+model.to('cuda')
