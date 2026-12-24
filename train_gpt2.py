@@ -173,3 +173,38 @@ max_length = 30
 model = GPT.from_pretrained('gpt2')
 model.eval()
 model.to('cuda')
+
+import tiktoken
+enc = tiktoken.get_encoding('gpt2')
+tokens = enc.encode("hey, there. How are ya doing!")
+tokens = torch.tensor(tokens, dtype=torch.long)
+tokens = tokens.unsqueeze(0).repeat(num_return_sequences, 1) 
+x = tokens.to('cuda')
+
+# generating the 5 different outputs for the sentence. x is (B, T), B = 5 and T = 9 , 20342, 11, 612, 13, 1374, 389, 21349, 1804, 0 here in this case.
+# seed = 42
+torch.manual_seed(42)
+torch.cuda.manual_seed(42)
+
+while x.size(1) < max_length:   # max_length here is 30
+    # forward the model for logits
+    with torch.no_grad():
+        logits = model(x) # (B, T, vocab_size)
+        # take the logits at the last position
+        logits = logits[:, -1, :] # we dont need the T here at atlll so skipping that we just need the values for vocab_size corresponding to each batch
+        # get the probabilities
+        prob = F.softmax(logits, dim = 1)
+        # do the top_k sampling of 50
+        # top_kprobs here becomes (5,50) topk_indices is (5,50)
+        topk_probs, topk_indices = torch.topk(prob, 50, dim = -1)
+        # select a token from top k probabilities
+        ix = torch.multinomial(topk_probs, 1) 
+        # take the corresponding indices 
+        xcol = torch.gather(topk_indices, -1, ix)
+        # append to sequence
+        x = torch.cat((x, xcol), dim=1)
+
+for i in range(num_return_sequences):
+    tokens = x[i, :max_length].tolist()
+    decoded = enc.decode(tokens)
+    print(">", decoded)
