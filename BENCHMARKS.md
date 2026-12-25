@@ -13,3 +13,9 @@
 | --- | --- | --- | --- | --- | --- |
 | `norm` | FP32 (no quantization) | 922.47 ms (2.22) | 642.61-671.17 ms | 3.05-3.19 | 34.76 |
 | `scaler` | FP16 mixed precision + `GradScaler` | 700.45 ms (2.92) | 281.74-313.86 ms | 6.55-7.27 | 34.79 |
+
+## Theoretical Peak vs. Actual Speedup (Notes)
+- **Datasheet ceiling:** 8.1 TFLOPS (FP32) -> 65 TFLOPS (FP16/FP32 Tensor Cores, ~8x peak).
+- **Measured training speedup:** ~2.2x-2.3x steady-state (steps 1-49, B=4, T=32).
+- **Main gap drivers:** Memory/launch overhead, GradScaler bookkeeping, Python head loop, and non-matmul ops (LayerNorm, softmax, masking, loss, AdamW updates).
+- **Scaling note:** Larger models increase the matmul share relative to non-matmul ops, though T4 VRAM (~15 GB) and memory bandwidth limit how far that holds.
